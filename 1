@@ -1,0 +1,87 @@
+import re
+import datetime
+import numpy as np
+from difflib import SequenceMatcher
+from sentence_transformers import SentenceTransformer
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import StandardScaler
+
+# ---- Heuristic Layer ----
+
+DEFAULT_IMAGES = {"default1.png", "avatar_generic.png"}
+
+def similarity(a, b):
+    return SequenceMatcher(None, a.lower(), b.lower()).ratio()
+
+def duplicate_comments(comments, threshold=0.95):
+    for i in range(len(comments)):
+        for j in range(i + 1, len(comments)):
+            if similarity(comments[i], comments[j]) >= threshold:
+                return True
+    return False
+
+def suspicious_username(username):
+    return bool(re.search(r"\d+-|\-\d+|\d{3,}", username))
+
+def heuristic_risk(account):
+    risk = 0
+    age_days = (datetime.date.today() - account["created"]).days
+    
+    if duplicate_comments(account["comments"]):
+        risk += 1
+    if age_days < 365:
+        risk += 1
+    if suspicious_username(account["username"]):
+        risk += 1
+    if account["profile_image"] in DEFAULT_IMAGES:
+        risk += 1
+        
+    return risk
+
+
+# ---- ML Behavioral Layer ----
+
+embedder = SentenceTransformer("all-MiniLM-L6-v2")
+
+# In production: load pre-trained scaler + model
+scaler = StandardScaler()
+model = IsolationForest(contamination=0.05)
+
+def extract_features(account):
+    age_days = (datetime.date.today() - account["created"]).days
+    post_rate = len(account["comments"]) / max(age_days, 1)
+
+    embeddings = embedder.encode(account["comments"])
+    variance = np.var(embeddings)
+
+    sim_matrix = np.inner(embeddings, embeddings)
+    avg_similarity = (
+        (sim_matrix.sum() - len(sim_matrix)) /
+        max(len(sim_matrix)**2 - len(sim_matrix), 1)
+    )
+
+    return np.array([age_days, post_rate, variance, avg_similarity])
+
+
+def ml_prediction(account):
+    features = extract_features(account).reshape(1, -1)
+    features_scaled = scaler.fit_transform(features)  # production: pre-fitted
+    prediction = model.fit_predict(features_scaled)   # production: pre-trained
+    return prediction[0]  # 1 = human-like, -1 = anomalous
+
+
+# ---- Final Decision Engine ----
+
+def is_human(account):
+    risk = heuristic_risk(account)
+
+    # Immediate reject for extreme heuristic signals
+    if risk >= 3:
+        return False
+
+    ml_result = ml_prediction(account)
+
+    if ml_result == -1 and risk >= 1:
+        return False
+
+    return True
